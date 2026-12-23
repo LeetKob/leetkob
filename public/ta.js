@@ -84,6 +84,7 @@ async function openQueue(lab) {
       ? el('p', { className: 'v-pass' }, `Marks published at ${Lk.when(q.publishedAt)}.`)
       : el('button', { type: 'button', on: { click: () => publishLab(lab) } }, 'Publish marks'),
   );
+  openAppeals(lab);
   if (q.items.length === 0) return fill('queue', el('p', { className: 'muted' }, 'Nothing to review yet.'));
   fill(
     'queue',
@@ -246,3 +247,105 @@ document.getElementById('create-form').addEventListener('submit', async (e) => {
 });
 
 if (Lk.requireRole('ta', 'admin')) loadLabs();
+
+// Appeals (docs/contract/appeals.md): list, accept / reject with a reason, reopen a rejected one.
+function appealHistory(a) {
+  return el(
+    'ul',
+    { className: 'muted' },
+    a.history.map((h) =>
+      el(
+        'li',
+        {},
+        `${Lk.when(h.at)} · ${h.action} by ${h.by} (${h.byRole})` +
+          (h.markBefore !== null ? ` · mark ${h.markBefore} → ${h.markAfter}` : '') +
+          (h.reason ? ` · “${h.reason}”` : ''),
+      ),
+    ),
+  );
+}
+
+async function actOnAppeal(lab, a, path, body) {
+  const res = await Lk.api('POST', `/appeals/${a.id}/${path}`, body);
+  if (!res.ok) return Lk.showError('appeals-message', res);
+  fill('appeals-message', el('p', { className: 'v-pass' }, `Appeal #${a.id} is now ${res.body.status}.`));
+  await openAppeals(lab);
+}
+
+async function openAppeals(lab) {
+  document.getElementById('appeals-section').hidden = false;
+  fill('appeals-title', `Appeals — ${lab.title}`);
+  const res = await Lk.api('GET', `/labs/${lab.id}/appeals`);
+  if (!res.ok) return Lk.showError('appeals', res);
+  if (res.body.appeals.length === 0) return fill('appeals', el('p', { className: 'muted' }, 'No appeals.'));
+  fill(
+    'appeals',
+    res.body.appeals.map((a) => {
+      const reason = el('textarea', {
+        rows: 2,
+        placeholder: 'Your reason (required, at least 10 characters)',
+      });
+      const actions =
+        a.status === 'pending'
+          ? [
+              el(
+                'button',
+                {
+                  type: 'button',
+                  on: {
+                    click: () =>
+                      actOnAppeal(lab, a, 'decision', { decision: 'accept', reason: reason.value }),
+                  },
+                },
+                'Accept',
+              ),
+              el(
+                'button',
+                {
+                  type: 'button',
+                  on: {
+                    click: () =>
+                      actOnAppeal(lab, a, 'decision', { decision: 'reject', reason: reason.value }),
+                  },
+                },
+                'Reject',
+              ),
+            ]
+          : a.status === 'rejected'
+            ? [
+                el(
+                  'button',
+                  {
+                    type: 'button',
+                    on: { click: () => actOnAppeal(lab, a, 'reopen', { reason: reason.value }) },
+                  },
+                  'Reopen',
+                ),
+              ]
+            : [];
+      return el(
+        'div',
+        { className: 'notice' },
+        el(
+          'p',
+          {},
+          `#${a.id} · ${a.studentName} · submission #${a.submissionId} · constraint ${a.constraint} · `,
+          el(
+            'b',
+            {
+              className: `v-${a.status === 'accepted' ? 'pass' : a.status === 'rejected' ? 'violation' : 'unsure'}`,
+            },
+            a.status,
+          ),
+        ),
+        el('p', {}, `Student: “${a.reason}”`),
+        a.decision
+          ? el('p', {}, `Decision by ${a.decision.by} at ${Lk.when(a.decision.at)}: “${a.decision.reason}”`)
+          : null,
+        appealHistory(a),
+        actions.length ? reason : null,
+        actions,
+      );
+    }),
+  );
+}

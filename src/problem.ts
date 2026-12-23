@@ -18,6 +18,12 @@ export const PROBLEMS = {
   'deadline-passed': { status: 422, title: 'Deadline passed' },
   'reviews-pending': { status: 409, title: 'Reviews pending' },
   'already-published': { status: 409, title: 'Marks already published' },
+  'not-published': { status: 409, title: 'Marks not published yet' },
+  'appeal-window-closed': { status: 409, title: 'Appeal window closed' },
+  'appeal-exists': { status: 409, title: 'Already appealed' },
+  'not-a-deduction': { status: 422, title: 'Nothing to appeal' },
+  'appeal-not-pending': { status: 409, title: 'Appeal already decided' },
+  'appeal-not-rejected': { status: 409, title: 'Only a rejected appeal can be reopened' },
   internal: { status: 500, title: 'Internal error' },
 } as const satisfies Record<string, { status: number; title: string }>;
 
