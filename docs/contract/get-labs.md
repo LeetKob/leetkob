@@ -52,7 +52,7 @@ A student or a TA of the lab's class, or an admin. Everyone else gets the `404` 
 | `constraints` | In the TA's order, with the deduction out of 10 (FAQ-06). |
 | `testCount` | How many tests; never their input or output. |
 | `mySubmissions` | **Only for a student**: their own submissions to this lab, newest first, with the status as `GET /submissions/{id}` shows it. Absent for a TA or an admin. |
-| `publishedMark` | **Only for a student after `POST /labs/{labId}/publish`**: `{ mark, baseMark, totalDeduction, publishedAt, deductions }`. `null` before marks are published. |
+| `publishedMark` | **Only for a student after `POST /labs/{labId}/publish`**: `{ mark, baseMark, totalDeduction, publishedAt, deductions }`; each deduction is `{ constraint, text, deduction, evidence: [{ line, text }], reason }` (FAQ-08). An accepted appeal removes its deduction and lowers `totalDeduction` (docs/contract/appeals.md). `null` before marks are published. |
 
 ## 5. Change policy
 

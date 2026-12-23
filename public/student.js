@@ -74,7 +74,15 @@ async function openLab(id) {
                 'ul',
                 {},
                 currentLab.publishedMark.deductions.map((d) =>
-                  el('li', {}, `${d.constraint}: -${d.deduction} (${d.text})`),
+                  el(
+                    'li',
+                    {},
+                    `${d.constraint}: -${d.deduction} (${d.text})`,
+                    d.reason ? el('div', { className: 'muted' }, `Why: ${d.reason}`) : null,
+                    (d.evidence ?? []).map((e) =>
+                      el('div', { className: 'code' }, `line ${e.line}: ${e.text}`),
+                    ),
+                  ),
                 ),
               )
             : null,
