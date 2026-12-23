@@ -23,4 +23,9 @@ export default tseslint.config(
     ignores: ['public/common.js'],
     languageOptions: { globals: { Lk: 'readonly' } },
   },
+  {
+    // The load test prints its report on stdout: that output is the product of the script.
+    files: ['load/**/*.mjs'],
+    rules: { 'no-console': 'off' },
+  },
 );
