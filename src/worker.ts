@@ -7,6 +7,7 @@
 //
 //   npm run worker                       MODEL_OFF=1 → hard rules only; otherwise LLM_API_KEY is required
 //   Environment: DATABASE_PATH, MODEL_OFF, LLM_API_KEY, LLM_MODEL, LLM_TIMEOUT_MS, CALLS_LOG
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { hostname } from 'node:os';
 import type { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
@@ -22,6 +23,9 @@ import { judge as sandboxJudge } from './sandbox/runner.ts';
 import type { JudgeFn, ReviewBudget, ReviewFn } from './types.ts';
 
 export const DEFAULT_LAB_COST_CAP_USD = 0.5;
+
+/** Which submission a model call belongs to, per async context: correct with WORKER_CONCURRENCY > 1. */
+const reviewContext = new AsyncLocalStorage<{ submissionId: number; ctx: TraceCtx; labId: number }>();
 
 export interface WorkerDeps {
   judge: JudgeFn;
@@ -131,24 +135,28 @@ export async function processJob(
         db.prepare('UPDATE labs SET spent_usd = spent_usd + ? WHERE id = ?').run(usd, sub.lab_id);
       },
     };
-    const verdicts = await deps.review(
-      { statement: sub.statement, constraints, source: sub.code },
-      {
-        modelOff: deps.modelOff,
-        budget,
-        observe: {
-          hardRules: (h) =>
-            recordSpan({
-              traceId: trace.traceId,
-              parentId: reviewCtx.spanId,
-              name: 'checker.hard-rules',
-              startMs: h.startMs,
-              durationMs: h.durationMs,
-              submissionId: sub.id,
-              attrs: { decided: h.decided, forModel: h.forModel },
-            }),
-        },
-      },
+    const verdicts = await reviewContext.run(
+      { submissionId: sub.id, ctx: reviewCtx, labId: sub.lab_id },
+      () =>
+        deps.review(
+          { statement: sub.statement, constraints, source: sub.code },
+          {
+            modelOff: deps.modelOff,
+            budget,
+            observe: {
+              hardRules: (h) =>
+                recordSpan({
+                  traceId: trace.traceId,
+                  parentId: reviewCtx.spanId,
+                  name: 'checker.hard-rules',
+                  startMs: h.startMs,
+                  durationMs: h.durationMs,
+                  submissionId: sub.id,
+                  attrs: { decided: h.decided, forModel: h.forModel },
+                }),
+            },
+          },
+        ),
     );
     recordSpan({
       ...reviewCtx,
@@ -273,9 +281,7 @@ function depsFromEnv(env: NodeJS.ProcessEnv): WorkerDeps {
   if (!env.LLM_API_KEY) throw new Error('LLM_API_KEY is not set: set it, or run the worker with MODEL_OFF=1');
   const timeoutMs = Number(env.LLM_TIMEOUT_MS) || 60_000;
   const callsLog = env.CALLS_LOG || 'data/calls.jsonl';
-  let current = 0;
-  let currentCtx: TraceCtx | undefined;
-  let currentLab: number | undefined;
+  let current = 0; // fallback when a call happens outside reviewContext (it never does in processJob)
   const review = createReview(
     createSemanticReview({
       client: createGeminiClient({
@@ -285,7 +291,11 @@ function depsFromEnv(env: NodeJS.ProcessEnv): WorkerDeps {
       }),
       timeoutMs,
       onCall: (entry) => {
-        appendCall(callsLog, { submission: `submission ${current}`, ...entry });
+        const store = reviewContext.getStore();
+        const submissionId = store?.submissionId ?? current;
+        const currentCtx = store?.ctx;
+        const currentLab = store?.labId;
+        appendCall(callsLog, { submission: `submission ${submissionId}`, ...entry });
         const usd = costUsd(entry.promptTokens ?? 0, entry.outputTokens ?? 0);
         if (currentCtx) {
           recordSpan({
@@ -295,7 +305,7 @@ function depsFromEnv(env: NodeJS.ProcessEnv): WorkerDeps {
             startMs: Date.now() - entry.ms,
             durationMs: entry.ms,
             status: entry.outcome === 'ok' || entry.outcome === 'cost-cap' ? 'ok' : 'error',
-            submissionId: current,
+            submissionId,
             attrs: {
               labId: currentLab,
               outcome: entry.outcome,
@@ -310,7 +320,7 @@ function depsFromEnv(env: NodeJS.ProcessEnv): WorkerDeps {
         }
         log(entry.outcome === 'ok' || entry.outcome === 'cost-cap' ? 'info' : 'warn', 'model call', {
           traceId: currentCtx?.traceId,
-          submissionId: current,
+          submissionId,
           outcome: entry.outcome,
           model: entry.model ?? env.LLM_MODEL ?? DEFAULT_MODEL,
           ms: entry.ms,
@@ -328,10 +338,8 @@ function depsFromEnv(env: NodeJS.ProcessEnv): WorkerDeps {
     review,
     modelOff,
     labCostCapUsd,
-    reviewing: (id, ctx, labId) => {
+    reviewing: (id) => {
       current = id;
-      currentCtx = ctx;
-      currentLab = labId;
     },
   };
 }
@@ -347,18 +355,24 @@ async function main() {
   };
   process.on('SIGINT', stop);
   process.on('SIGTERM', stop);
-  log('info', 'worker started', { worker: name, modelOff: deps.modelOff });
+  // WORKER_CONCURRENCY loops share this process and its database connection. claimJob is one
+  // statement, and no transaction in processJob spans an await, so two loops never get the same job.
+  const concurrency = Math.min(4, Math.max(1, Number(process.env.WORKER_CONCURRENCY) || 1));
+  log('info', 'worker started', { worker: name, modelOff: deps.modelOff, concurrency });
   let nextAlertCheck = 0;
-  while (!stopping) {
-    if (Date.now() >= nextAlertCheck) {
-      nextAlertCheck = Date.now() + 30_000; // the SLO alert is evaluated every 30 s (src/alerts.ts)
-      await evaluateAlerts(db).catch((err: unknown) =>
-        log('error', 'alert evaluation failed', { error: (err as Error).name }),
-      );
+  const loop = async (slot: number) => {
+    while (!stopping) {
+      if (slot === 0 && Date.now() >= nextAlertCheck) {
+        nextAlertCheck = Date.now() + 30_000; // the SLO alert is evaluated every 30 s (src/alerts.ts)
+        await evaluateAlerts(db).catch((err: unknown) =>
+          log('error', 'alert evaluation failed', { error: (err as Error).name }),
+        );
+      }
+      const worked = await runOnce(db, deps, `${name}#${slot}`);
+      if (!worked && !stopping) await new Promise((r) => setTimeout(r, 500));
     }
-    const worked = await runOnce(db, deps, name);
-    if (!worked && !stopping) await new Promise((r) => setTimeout(r, 500));
-  }
+  };
+  await Promise.all(Array.from({ length: concurrency }, (_, i) => loop(i)));
   db.close();
   log('info', 'worker stopped', { worker: name });
 }
