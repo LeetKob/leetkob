@@ -13,6 +13,9 @@ interface FinalVerdictRow {
   text: string;
   deduction: number;
   effective_verdict: 'pass' | 'violation' | 'unsure';
+  evidence_json: string;
+  reason: string | null;
+  review_note: string | null;
 }
 
 export function humanGateRouter(db: DatabaseSync, sampleRng?: SampleRng) {
@@ -118,7 +121,8 @@ export function humanGateRouter(db: DatabaseSync, sampleRng?: SampleRng) {
     const verdictRows = db
       .prepare(
         `SELECT v.submission_id, v.constraint_id, k.text, k.deduction,
-                COALESCE(v.reviewed_verdict, v.verdict) AS effective_verdict
+                COALESCE(v.reviewed_verdict, v.verdict) AS effective_verdict,
+                v.evidence_json, v.reason, v.review_note
            FROM (${COUNTED_SQL}) c
            JOIN constraint_verdicts v ON v.submission_id = c.id
            JOIN lab_constraints k ON k.lab_id = ? AND k.constraint_id = v.constraint_id
@@ -161,7 +165,15 @@ export function humanGateRouter(db: DatabaseSync, sampleRng?: SampleRng) {
         const deductions = isAccepted
           ? (bySub.get(c.id) ?? [])
               .filter((v) => v.effective_verdict === 'violation')
-              .map((v) => ({ constraint: v.constraint_id, text: v.text, deduction: v.deduction }))
+              // FAQ-08: after Publish the student sees each deduction's constraint, amount, evidence lines
+              // and reason (the TA's note when there is one, otherwise the checker's sentence).
+              .map((v) => ({
+                constraint: v.constraint_id,
+                text: v.text,
+                deduction: v.deduction,
+                evidence: JSON.parse(v.evidence_json) as { line: number; text: string }[],
+                reason: v.review_note ?? v.reason ?? null,
+              }))
           : [];
         const totalDeduction = deductions.reduce((sum, d) => sum + d.deduction, 0);
         const mark = isAccepted ? Math.max(0, baseMark - totalDeduction) : 0;

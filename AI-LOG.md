@@ -421,3 +421,69 @@ Asked for: contracts and contract tests first (`docs/contract/post-lab-publish.m
 Changed / fixed while building:
 - Two slips in the initial `test/contract/human-gate.test.ts` caught on the first test run: (1) a module-level `nextSub` counter shifted submission IDs between fixed-seed runs, fixed by comparing 0-based `subIds.indexOf(id)` indices; (2) `assert.equal(pubOk.status, 200, await pubOk.text())` consumed the response stream before `pubOk.json()`, fixed by reading text once then `JSON.parse`.
 - Left unrun locally (requires user's `LLM_API_KEY`, GitHub Secrets/PR, Docker daemon for `test:sandbox` on Windows, and Classroom red-team target assignment): live CI `eval` run on PR/tag, 3 repeated real-model runs, red/green PR demonstration, and `docs/red-team/`.
+
+# PA#5 — Final build, running and observed
+
+Assistant: Claude (Claude app, Claude Opus 5.5) wrote the first version of every part below, on
+2026-12-23, from the PA#4 state of the repository; the team reviewed, deployed, ran and corrected it.
+Product model in production: Google Gemini `gemini-3.5-flash-lite` (`LLM_MODEL` in `/etc/leetkob/worker.env`).
+**What one lab actually cost:** TODO (team) — read `modelCostUsd` from the load-test output, or "Model
+spend by lab" on `/ops`, for the load-test lab (80 submissions): `… USD` for `… model calls`.
+No secret was given to the assistant; it never saw the API key, the ops password or any account password.
+
+## 2026-12-23 — appeals (commit "PA5: appeals per deduction …")
+Asked for: appeals as the brief and the product owners' FAQ describe them. The assistant read FAQ-12, 13
+and 14 from the FAQ repository before writing code.
+Kept: one appeal per deduction (UNIQUE key), refusal before Publish (`409 not-published`), 7-day window,
+reasons on both sides, `appeal_events` as the record of who/when/why/mark before and after, a student
+appealing someone else's submission gets the same `404` as for a missing one.
+Decided: FAQ-14 forbids the *student* reopening; FAQ-12 lets the TA correct a mark with a reason. We
+implemented "reopen" as a TA-only action on a rejected appeal, with a reason, so the walkthrough's step 5
+works and the history stays in one place (`docs/contract/appeals.md`).
+Found while checking against the FAQ: published deductions carried only constraint and amount, but FAQ-08
+says the student sees evidence lines and the reason after Publish. Fixed in
+"PA5: published deductions carry evidence lines and reason (FAQ-08)".
+
+## 2026-12-23 — logs, traces, dashboard, SLO and alert (commit "PA5: structured logs, traces …")
+Asked for: logs findable by one id, a trace from the HTTP request through the queue into the worker, a
+dashboard with the rubric's metrics, one SLO and an alert on it, all readable without a paid service.
+Kept: everything in SQLite next to the data (`obs_logs`, `obs_spans`, `obs_alerts`), `/ops` behind HTTP
+Basic, the trace id stored on the job row so the worker continues the request's trace, the model span with
+model, tokens and cost.
+**Wrong, caught by us before it shipped:**
+- The first log filter dropped any field whose name *contained* `prompt` or `token`, so the model call's
+  `promptTokens` / `outputTokens` would never have reached a log line. Caught reading the filter against
+  the model-call log; changed to whole-name matches (`src/obs.ts`, `FORBIDDEN_FIELD`).
+- `/version` read the commit with `git rev-parse` inside the API process. On the VM the API runs as
+  `leetkob-api` in `/opt/leetkob`, owned by root, where git refuses to read ("dubious ownership") and the
+  endpoint would have said `unknown`. Caught by reading `deploy/leetkob-api.service`, not by a failure;
+  `deploy/update.sh` now writes `REVISION` as root and `/version` reads that first.
+- The model-call callback used one shared "current submission" variable. With more than one job in
+  flight, a model span could be attached to the wrong submission's trace. Caught in review; the
+  concurrency change uses `AsyncLocalStorage` instead.
+Checked: `test/unit/trace.test.ts` (one trace from POST to stored verdict; every log line of a submission
+found by its id; the source code appears in no log line; the alert fires once and resolves once).
+
+## 2026-12-23 — the load script (commit "PA5: load test in load/ …")
+Asked for: 80 different students, one lab, all sent within 10 s, retries that cannot duplicate, the numbers
+the rubric lists, a Dockerfile with no mounts.
+Kept: students sign in **before** the burst; student i sends at `i × 5000/80` ms, each request on its own
+promise (not one after another); a 429 / 409 in-flight / 5xx / network error is retried with the **same**
+Idempotency-Key; duplicates are counted from each student's own list of submissions.
+**Wrong, caught by a log:** the first local rehearsal (API + a stand-in worker with a fake judge, no Docker
+in the assistant's sandbox) sat with 80 jobs `queued`. `worker.log` showed the stand-in worker had never
+started (top-level `await` in a `.ts` file run as CommonJS). The fault was in the rehearsal harness, not in
+the product, but it is exactly the kind of run that would have looked like "the queue never drains".
+Restarted as `.mts`; the rehearsal then gave 80/80 accepted, 80/80 final, 0 created twice, all sent
+within 4.94 s. Those rehearsal latencies are meaningless (the worker was down for 7 minutes) and are not
+in `load/RESULT.md`.
+`npx eslint .` failed on `console.log` in `load/`: the report is the script's product, so `load/**` allows
+console (`eslint.config.js`).
+**Rejected:** committing "judge N jobs at once" before the first production run. It would have made the fix
+in the post-mortem older than the incident. The assistant drafted it as a separate patch; the team applies
+it only if run 1 shows the single worker is what saturates.
+
+## 2026-12-23 — post-mortem
+The assistant did not write the incident: it cannot see our logs, CI runs or chat. It gave the template
+and the list of evidence `/ops` records. TODO (team): who wrote it, which entries you changed after
+checking them against the logs and `git log`.

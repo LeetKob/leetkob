@@ -10,11 +10,13 @@
 import { hostname } from 'node:os';
 import type { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
-import { appendCall, DEFAULT_MODEL } from './checker/call-log.ts';
+import { appendCall, costUsd, DEFAULT_MODEL } from './checker/call-log.ts';
 import { createGeminiClient } from './checker/gemini.ts';
 import { createReview } from './checker/review.ts';
 import { createSemanticReview } from './checker/semantic.ts';
 import { openDb } from './db.ts';
+import { evaluateAlerts } from './alerts.ts';
+import { initObs, log, newSpanId, newTraceId, recordSpan, withSpan, type TraceCtx } from './obs.ts';
 import { claimJob, finishJob, noteFailure, type Job } from './queue.ts';
 import { judge as sandboxJudge } from './sandbox/runner.ts';
 import type { JudgeFn, ReviewBudget, ReviewFn } from './types.ts';
@@ -26,8 +28,8 @@ export interface WorkerDeps {
   review: ReviewFn;
   modelOff: boolean;
   labCostCapUsd?: number;
-  /** Told which submission is about to be reviewed (for the call log). */
-  reviewing?: (submissionId: number) => void;
+  /** Told which submission is about to be reviewed, and under which span (for the call log and the trace). */
+  reviewing?: (submissionId: number, ctx?: TraceCtx, labId?: number) => void;
 }
 
 interface SubmissionRow {
@@ -42,7 +44,12 @@ interface SubmissionRow {
   cost_cap_usd: number | null;
 }
 
-export async function processJob(db: DatabaseSync, job: Job, deps: WorkerDeps): Promise<void> {
+export async function processJob(
+  db: DatabaseSync,
+  job: Job,
+  deps: WorkerDeps,
+  trace: TraceCtx = { traceId: newTraceId(), spanId: newSpanId() },
+): Promise<void> {
   const sub = db
     .prepare(
       `SELECT s.id, s.lab_id, s.student_id, s.code, s.status, l.statement, l.cpu_ms, l.memory_mb, l.cost_cap_usd
@@ -66,12 +73,22 @@ export async function processJob(db: DatabaseSync, job: Job, deps: WorkerDeps): 
       .prepare('SELECT input, expected_output FROM lab_tests WHERE lab_id = ? ORDER BY idx')
       .all(sub.lab_id)
       .map((t) => ({ input: String(t.input), expected: String(t.expected_output) }));
-    const judged = await deps.judge({
-      jobId: `s${sub.id}-a${job.attempt}`,
-      source: sub.code,
-      tests,
-      cpuMs: Number(sub.cpu_ms),
-      memoryMb: Number(sub.memory_mb),
+    const judged = await withSpan('judge.sandbox', trace, sub.id, async (_ctx, attrs) => {
+      const r = await deps.judge({
+        jobId: `s${sub.id}-a${job.attempt}`,
+        source: sub.code,
+        tests,
+        cpuMs: Number(sub.cpu_ms),
+        memoryMb: Number(sub.memory_mb),
+      });
+      Object.assign(attrs, { status: r.status, tests: tests.length, attempt: job.attempt });
+      return r;
+    });
+    log('info', 'judged', {
+      traceId: trace.traceId,
+      submissionId: sub.id,
+      status: judged.status,
+      attempt: job.attempt,
     });
     db.prepare(
       `INSERT INTO judge_results (submission_id, status, compile_stderr, tests_json, judged_at)
@@ -99,7 +116,9 @@ export async function processJob(db: DatabaseSync, job: Job, deps: WorkerDeps): 
     .prepare('SELECT 1 FROM constraint_verdicts WHERE submission_id = ? LIMIT 1')
     .get(sub.id);
   if (result?.status === 'accepted' && constraints.length > 0 && !superseded && !alreadyReviewed) {
-    deps.reviewing?.(sub.id);
+    const reviewCtx = { traceId: trace.traceId, spanId: newSpanId() };
+    const reviewStart = Date.now();
+    deps.reviewing?.(sub.id, reviewCtx, sub.lab_id);
     const capUsd = sub.cost_cap_usd ?? deps.labCostCapUsd ?? DEFAULT_LAB_COST_CAP_USD;
     const budget: ReviewBudget = {
       canSpend: () => {
@@ -114,14 +133,43 @@ export async function processJob(db: DatabaseSync, job: Job, deps: WorkerDeps): 
     };
     const verdicts = await deps.review(
       { statement: sub.statement, constraints, source: sub.code },
-      { modelOff: deps.modelOff, budget },
+      {
+        modelOff: deps.modelOff,
+        budget,
+        observe: {
+          hardRules: (h) =>
+            recordSpan({
+              traceId: trace.traceId,
+              parentId: reviewCtx.spanId,
+              name: 'checker.hard-rules',
+              startMs: h.startMs,
+              durationMs: h.durationMs,
+              submissionId: sub.id,
+              attrs: { decided: h.decided, forModel: h.forModel },
+            }),
+        },
+      },
     );
+    recordSpan({
+      ...reviewCtx,
+      parentId: trace.spanId,
+      name: 'checker.review',
+      startMs: reviewStart,
+      durationMs: Date.now() - reviewStart,
+      submissionId: sub.id,
+      attrs: {
+        constraints: constraints.length,
+        verdicts: Object.fromEntries(verdicts.map((v) => [v.constraint, v.verdict])),
+        modelOff: deps.modelOff,
+      },
+    });
     const insert = db.prepare(
       `INSERT INTO constraint_verdicts
          (submission_id, constraint_id, verdict, evidence_json, source, unsure_reason, reason, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (submission_id, constraint_id) DO NOTHING`,
     );
     const at = new Date().toISOString();
+    const storeStart = Date.now();
     db.exec('BEGIN IMMEDIATE');
     try {
       for (const v of verdicts) {
@@ -141,6 +189,22 @@ export async function processJob(db: DatabaseSync, job: Job, deps: WorkerDeps): 
       db.exec('ROLLBACK');
       throw err;
     }
+    recordSpan({
+      traceId: trace.traceId,
+      parentId: trace.spanId,
+      name: 'db.store-verdicts',
+      startMs: storeStart,
+      durationMs: Date.now() - storeStart,
+      submissionId: sub.id,
+      attrs: { verdicts: verdicts.length },
+    });
+    log('info', 'verdicts stored', {
+      traceId: trace.traceId,
+      submissionId: sub.id,
+      verdicts: verdicts
+        .map((v) => `${v.constraint}:${v.verdict}${v.unsureReason ? `(${v.unsureReason})` : ''}`)
+        .join(','),
+    });
   }
   finishJob(db, job.id);
 }
@@ -149,13 +213,53 @@ export async function processJob(db: DatabaseSync, job: Job, deps: WorkerDeps): 
 export async function runOnce(db: DatabaseSync, deps: WorkerDeps, worker: string): Promise<boolean> {
   const job = claimJob(db, worker);
   if (!job) return false;
+  const claimedAt = Date.now();
+  const trace: TraceCtx = { traceId: job.traceId ?? newTraceId(), spanId: newSpanId() };
+  if (job.createdAt) {
+    const created = Date.parse(job.createdAt);
+    recordSpan({
+      traceId: trace.traceId,
+      parentId: trace.spanId,
+      name: 'queue.wait',
+      startMs: created,
+      durationMs: claimedAt - created,
+      submissionId: job.submissionId,
+      attrs: { jobId: job.id, attempt: job.attempt },
+    });
+  }
+  log('info', 'job claimed', {
+    traceId: trace.traceId,
+    submissionId: job.submissionId,
+    jobId: job.id,
+    attempt: job.attempt,
+    worker,
+    queueWaitMs: job.createdAt ? claimedAt - Date.parse(job.createdAt) : null,
+  });
+  let status: 'ok' | 'error' = 'ok';
   try {
-    await processJob(db, job, deps);
+    await processJob(db, job, deps, trace);
   } catch (err) {
+    status = 'error';
     // The job stays claimed until its lease runs out; then a worker tries again (up to MAX_ATTEMPTS).
     noteFailure(db, job.id, 'the attempt failed; it will be retried');
-    console.error(`job ${job.id} (submission ${job.submissionId}) attempt ${job.attempt} failed:`, err);
+    log('error', 'job attempt failed', {
+      traceId: trace.traceId,
+      submissionId: job.submissionId,
+      jobId: job.id,
+      attempt: job.attempt,
+      error: (err as Error)?.name ?? 'Error',
+      detail: String((err as Error)?.message ?? '').slice(0, 200),
+    });
   }
+  recordSpan({
+    ...trace,
+    name: 'worker.job',
+    startMs: claimedAt,
+    durationMs: Date.now() - claimedAt,
+    status,
+    submissionId: job.submissionId,
+    attrs: { jobId: job.id, attempt: job.attempt, worker },
+  });
   return true;
 }
 
@@ -170,6 +274,8 @@ function depsFromEnv(env: NodeJS.ProcessEnv): WorkerDeps {
   const timeoutMs = Number(env.LLM_TIMEOUT_MS) || 60_000;
   const callsLog = env.CALLS_LOG || 'data/calls.jsonl';
   let current = 0;
+  let currentCtx: TraceCtx | undefined;
+  let currentLab: number | undefined;
   const review = createReview(
     createSemanticReview({
       client: createGeminiClient({
@@ -178,15 +284,60 @@ function depsFromEnv(env: NodeJS.ProcessEnv): WorkerDeps {
         timeoutMs,
       }),
       timeoutMs,
-      onCall: (entry) => appendCall(callsLog, { submission: `submission ${current}`, ...entry }),
+      onCall: (entry) => {
+        appendCall(callsLog, { submission: `submission ${current}`, ...entry });
+        const usd = costUsd(entry.promptTokens ?? 0, entry.outputTokens ?? 0);
+        if (currentCtx) {
+          recordSpan({
+            traceId: currentCtx.traceId,
+            parentId: currentCtx.spanId,
+            name: 'checker.model',
+            startMs: Date.now() - entry.ms,
+            durationMs: entry.ms,
+            status: entry.outcome === 'ok' || entry.outcome === 'cost-cap' ? 'ok' : 'error',
+            submissionId: current,
+            attrs: {
+              labId: currentLab,
+              outcome: entry.outcome,
+              model: entry.model ?? env.LLM_MODEL ?? DEFAULT_MODEL,
+              promptTokens: entry.promptTokens ?? 0,
+              outputTokens: entry.outputTokens ?? 0,
+              costUsd: usd,
+              requestId: entry.requestId,
+            },
+          });
+        }
+        log(entry.outcome === 'ok' || entry.outcome === 'cost-cap' ? 'info' : 'warn', 'model call', {
+          traceId: currentCtx?.traceId,
+          submissionId: current,
+          outcome: entry.outcome,
+          model: entry.model ?? env.LLM_MODEL ?? DEFAULT_MODEL,
+          ms: entry.ms,
+          promptTokens: entry.promptTokens ?? 0,
+          outputTokens: entry.outputTokens ?? 0,
+          costUsd: usd,
+          error: entry.error ? entry.error.slice(0, 120) : undefined,
+        });
+      },
     }),
   );
-  return { judge: sandboxJudge, review, modelOff, labCostCapUsd, reviewing: (id) => (current = id) };
+  return {
+    judge: sandboxJudge,
+    review,
+    modelOff,
+    labCostCapUsd,
+    reviewing: (id, ctx, labId) => {
+      current = id;
+      currentCtx = ctx;
+      currentLab = labId;
+    },
+  };
 }
 
 async function main() {
   const deps = depsFromEnv(process.env);
   const db = openDb();
+  initObs(db, 'worker');
   const name = `${hostname()}:${process.pid}`;
   let stopping = false;
   const stop = () => {
@@ -194,13 +345,20 @@ async function main() {
   };
   process.on('SIGINT', stop);
   process.on('SIGTERM', stop);
-  console.error(`worker ${name} started (${deps.modelOff ? 'MODEL_OFF: hard rules only' : 'model on'})`);
+  log('info', 'worker started', { worker: name, modelOff: deps.modelOff });
+  let nextAlertCheck = 0;
   while (!stopping) {
+    if (Date.now() >= nextAlertCheck) {
+      nextAlertCheck = Date.now() + 30_000; // the SLO alert is evaluated every 30 s (src/alerts.ts)
+      await evaluateAlerts(db).catch((err: unknown) =>
+        log('error', 'alert evaluation failed', { error: (err as Error).name }),
+      );
+    }
     const worked = await runOnce(db, deps, name);
     if (!worked && !stopping) await new Promise((r) => setTimeout(r, 500));
   }
   db.close();
-  console.error(`worker ${name} stopped`);
+  log('info', 'worker stopped', { worker: name });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

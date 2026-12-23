@@ -99,3 +99,15 @@ const Lk = {
     );
   },
 };
+
+// Footer: the commit this deployment runs (GET /version), on every page.
+fetch('/version')
+  .then((r) => (r.ok ? r.json() : null))
+  .then((v) => {
+    if (!v) return;
+    const f = document.createElement('footer');
+    f.className = 'muted';
+    f.textContent = `LeeTKOB · commit ${v.commit.slice(0, 12)}${v.tags.length ? ' (' + v.tags.join(', ') + ')' : ''}`;
+    document.body.append(f);
+  })
+  .catch(() => {});

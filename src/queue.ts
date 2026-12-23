@@ -9,14 +9,23 @@ export interface Job {
   id: number;
   submissionId: number;
   attempt: number;
+  /** The trace the HTTP request that created the submission started (null for older jobs). */
+  traceId?: string | null;
+  createdAt?: string;
 }
 
 /** Called inside the transaction that creates the submission. */
-export function enqueue(db: DatabaseSync, submissionId: number, createdAt: string): void {
-  db.prepare('INSERT INTO jobs (submission_id, status, created_at) VALUES (?, ?, ?)').run(
+export function enqueue(
+  db: DatabaseSync,
+  submissionId: number,
+  createdAt: string,
+  traceId: string | null = null,
+): void {
+  db.prepare('INSERT INTO jobs (submission_id, status, created_at, trace_id) VALUES (?, ?, ?, ?)').run(
     submissionId,
     'queued',
     createdAt,
+    traceId,
   );
 }
 
@@ -44,13 +53,20 @@ export function claimJob(db: DatabaseSync, worker: string, now = Date.now()): Jo
                        WHERE status = 'queued'
                           OR (status = 'running' AND locked_until < ? AND attempts < ?)
                        ORDER BY id LIMIT 1)
-          RETURNING id, submission_id, attempts`,
+          RETURNING id, submission_id, attempts, trace_id, created_at`,
       )
       .get(worker, now + LEASE_MS, now, MAX_ATTEMPTS) as
-      { id: number; submission_id: number; attempts: number } | undefined;
+      | { id: number; submission_id: number; attempts: number; trace_id: string | null; created_at: string }
+      | undefined;
     db.exec('COMMIT');
     return row
-      ? { id: Number(row.id), submissionId: Number(row.submission_id), attempt: Number(row.attempts) }
+      ? {
+          id: Number(row.id),
+          submissionId: Number(row.submission_id),
+          attempt: Number(row.attempts),
+          traceId: row.trace_id,
+          createdAt: row.created_at,
+        }
       : null;
   } catch (err) {
     db.exec('ROLLBACK');

@@ -15,12 +15,17 @@ export default tseslint.config(
   },
   {
     // The screens: plain browser scripts. common.js defines Lk; the page scripts use it.
-    files: ['public/**/*.js'],
+    files: ['public/**/*.js', 'ops/**/*.js'],
     languageOptions: { sourceType: 'script', globals: { ...globals.browser } },
   },
   {
-    files: ['public/**/*.js'],
+    files: ['public/**/*.js', 'ops/**/*.js'],
     ignores: ['public/common.js'],
     languageOptions: { globals: { Lk: 'readonly' } },
+  },
+  {
+    // The load test prints its report on stdout: that output is the product of the script.
+    files: ['load/**/*.mjs'],
+    rules: { 'no-console': 'off' },
   },
 );

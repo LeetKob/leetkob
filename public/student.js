@@ -74,7 +74,15 @@ async function openLab(id) {
                 'ul',
                 {},
                 currentLab.publishedMark.deductions.map((d) =>
-                  el('li', {}, `${d.constraint}: -${d.deduction} (${d.text})`),
+                  el(
+                    'li',
+                    {},
+                    `${d.constraint}: -${d.deduction} (${d.text})`,
+                    d.reason ? el('div', { className: 'muted' }, `Why: ${d.reason}`) : null,
+                    (d.evidence ?? []).map((e) =>
+                      el('div', { className: 'code' }, `line ${e.line}: ${e.text}`),
+                    ),
+                  ),
                 ),
               )
             : null,
@@ -141,8 +149,10 @@ async function openSubmission(id) {
       ),
     );
   }
+  parts.push(el('h2', {}, 'Appeals'), el('div', { id: 'appeals' }));
   parts.push(el('h2', {}, 'Code'), Lk.codeBlock(s.code));
   fill('result', parts);
+  renderAppeals(id);
   if (IN_PROGRESS.includes(s.status)) {
     pollTimer = setTimeout(async () => {
       await openSubmission(id);
@@ -150,6 +160,69 @@ async function openSubmission(id) {
       if (lab.ok) renderMine(lab.body.mySubmissions);
     }, 2000);
   }
+}
+
+// Appeals (docs/contract/appeals.md; FAQ-13/14): after Publish, one appeal per deduction, with a reason.
+// The form is always shown: before Publish the server refuses it and says why.
+async function renderAppeals(submissionId) {
+  const res = await Lk.api('GET', `/submissions/${submissionId}/appeals`);
+  const list = res.ok ? res.body.appeals : [];
+  const constraint = el(
+    'select',
+    {},
+    (currentLab?.constraints ?? []).map((c) => el('option', { value: c.id }, `${c.id} (−${c.deduction})`)),
+  );
+  const target = el('input', { value: String(submissionId), size: 8, inputMode: 'numeric' });
+  const reason = el('textarea', {
+    rows: 3,
+    placeholder: 'Why you did not break this constraint (at least one sentence)',
+  });
+  const msg = el('div', { id: 'appeal-message' });
+  const send = async () => {
+    const r = await Lk.api('POST', `/submissions/${encodeURIComponent(target.value.trim())}/appeals`, {
+      constraint: constraint.value,
+      reason: reason.value,
+    });
+    if (!r.ok) return Lk.showError('appeal-message', r);
+    await renderAppeals(submissionId);
+    fill(
+      'appeal-message',
+      el('p', { className: 'v-pass' }, `Appeal #${r.body.id} sent. Status: ${r.body.status}.`),
+    );
+  };
+  fill(
+    'appeals',
+    list.length === 0
+      ? el('p', { className: 'muted' }, 'No appeals for this submission.')
+      : list.map((a) =>
+          el(
+            'div',
+            { className: 'notice' },
+            el('p', {}, `Appeal #${a.id} · constraint ${a.constraint} · `, el('b', {}, a.status)),
+            el('p', {}, `You wrote: “${a.reason}”`),
+            a.decision
+              ? el(
+                  'p',
+                  {},
+                  `${a.status === 'accepted' ? 'Accepted' : 'Rejected'} by ${a.decision.by} at ${Lk.when(a.decision.at)}: “${a.decision.reason}”`,
+                )
+              : el('p', { className: 'muted' }, 'Waiting for the TA.'),
+          ),
+        ),
+    el(
+      'form',
+      { on: { submit: (e) => (e.preventDefault(), send()) } },
+      el('h3', {}, 'Appeal a deduction'),
+      el('label', {}, 'Submission #'),
+      target,
+      el('label', {}, 'Constraint'),
+      constraint,
+      el('label', {}, 'Reason'),
+      reason,
+      el('button', { type: 'submit' }, 'Send appeal'),
+    ),
+    msg,
+  );
 }
 
 document.getElementById('code-file').addEventListener('change', async (e) => {
