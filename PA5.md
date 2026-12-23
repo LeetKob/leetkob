@@ -8,9 +8,9 @@ Team: Trần Thanh An (23120017) · Nguyễn Viết Toàn (23120096) · Nguyễn
 | Public URL | **https://20.44.181.81.sslip.io** |
 | Version endpoint | **https://20.44.181.81.sslip.io/version** → `{ "commit": "<sha of pa5>", "tags": ["pa5"], … }`; every page also shows the commit in its footer |
 | Observability (read-only) | **https://20.44.181.81.sslip.io/ops** — HTTP Basic, account in `ACCESS.md` |
-| Walkthrough recording (≤ 10 min, after tagging `pa5`) | TODO: unlisted YouTube / Drive link |
+| Walkthrough recording (≤ 10 min, after tagging `pa5`) | https://drive.google.com/drive/folders/1VvPXPGt2owqbZP_i2uk6XjDA3KaVOoGA (shared folder; the recording is the video file in it) |
 | Load test | [`load/`](load/) · result: [`load/RESULT.md`](load/RESULT.md) |
-| Post-mortem | [`docs/postmortem/`](docs/postmortem/) — TODO: link the file |
+| Post-mortem | [`docs/postmortem/2026-12-23-model-errors-and-single-worker.md`](docs/postmortem/2026-12-23-model-errors-and-single-worker.md) |
 | Accounts for marking | `ACCESS.md` in the zip (never committed; listed in `.gitignore`) |
 
 ## 1. Deployment
@@ -99,9 +99,11 @@ no other service; pages at **`/ops`** (read-only, HTTP Basic, `ACCESS.md`). Code
 - **Alert `judge-slo`:** evaluated by the worker every 30 s; fires when, over the last 15 minutes, fewer than
   95% of at least 5 eligible submissions (judged, or waiting more than 60 s) were judged within 60 s; resolves
   when the ratio is back. Each change is a row in the alert history (`/ops`, "SLO and alert"), an `error`
-  log line `alert firing` with the same time, and a notification to `ALERT_WEBHOOK_URL` (TODO: ntfy topic
-  or Discord webhook you set). **Fired:** TODO — time of the first `firing` row on production, and the
-  matching log line (`/ops` → "Latest errors and warnings").
+  log line `alert firing` with the same time, and a notification to `ALERT_WEBHOOK_URL`, an ntfy topic (URL in
+  `ACCESS.md`; anyone with it can read the history). **It fired on production** during load test run 1 at
+  2026-12-23 20:19:34 +07:00 (13:19:34Z), resolved at 20:33:52, and fired again during run 2 at 20:45:33:
+  `/ops` → "SLO and alert" (history), `/ops` → "Latest errors and warnings" (the `alert firing` lines), and
+  the notifications in [`load/alerts-ntfy.png`](load/alerts-ntfy.png).
 
 ## 4. Load test
 
@@ -126,4 +128,8 @@ usual container. Result: [`load/RESULT.md`](load/RESULT.md).
 
 ## 5. Post-mortem
 
-TODO: `docs/postmortem/<YYYY-MM-DD>-<slug>.md`.
+[`docs/postmortem/2026-12-23-model-errors-and-single-worker.md`](docs/postmortem/2026-12-23-model-errors-and-single-worker.md) —
+under an 80-submission burst, judge results took up to 4 minutes (one worker, one job at a time) and model
+calls answered HTTP 503/429 turned 14 reviews into `unsure`; the same errors failed the CI `eval` gate twice.
+Fix: PR #31 (retry with a test first, two jobs at once), checked by load test run 2 — which also showed the
+next limit, the provider's rate limit.

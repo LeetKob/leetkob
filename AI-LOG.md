@@ -427,9 +427,15 @@ Changed / fixed while building:
 Assistant: Claude (Claude app, Claude Opus 5.5) wrote the first version of every part below, on
 2026-12-23, from the PA#4 state of the repository; the team reviewed, deployed, ran and corrected it.
 Product model in production: Google Gemini `gemini-3.5-flash-lite` (`LLM_MODEL` in `/etc/leetkob/worker.env`).
-**What one lab actually cost:** TODO (team) — read `modelCostUsd` from the load-test output, or "Model
-spend by lab" on `/ops`, for the load-test lab (80 submissions): `… USD` for `… model calls`.
-No secret was given to the assistant; it never saw the API key, the ops password or any account password.
+**What one lab actually cost**, measured (`GET /ops/api/labs/{id}` and the load-test output, paid reference
+price — the key is on the free tier, so nothing was billed): lab 12, 80 submissions, 80 model calls →
+**0.0205 USD**; lab 13, 80 submissions, 79 calls → **0.0175 USD**. About 0.0003 USD per answered call; the
+0.50 USD cap per lab was never close.
+**Secrets — what went wrong:** while deploying, the team pasted the VM's SSH private key, the Gemini API key
+(inside a copied group-chat message) and the ops password into the assistant chat. The assistant said so,
+did not use or store them, and did not repeat the keys. Action: after the marking window closes
+(2026-12-30 22:00) An resets the VM's SSH key and we create a new model key (VM `worker.env` and the CI
+secret). The ops and load-test passwords are marking-only.
 
 ## 2026-12-23 — appeals (commit "PA5: appeals per deduction …")
 Asked for: appeals as the brief and the product owners' FAQ describe them. The assistant read FAQ-12, 13
@@ -484,6 +490,16 @@ in the post-mortem older than the incident. The assistant drafted it as a separa
 it only if run 1 shows the single worker is what saturates.
 
 ## 2026-12-23 — post-mortem
-The assistant did not write the incident: it cannot see our logs, CI runs or chat. It gave the template
-and the list of evidence `/ops` records. TODO (team): who wrote it, which entries you changed after
-checking them against the logs and `git log`.
+The incident is the team's own: we ran the CI, the deploy and both load tests, and pasted every output,
+screenshot and log grep into the chat. From those, the assistant drafted
+`docs/postmortem/2026-12-23-model-errors-and-single-worker.md` and `load/RESULT.md`; each timeline entry
+points at something we can open (CI run, PR, commit, `/ops` row, ntfy notification, log line, script output).
+**Wrong, caught by run 2:** after run 1 the assistant predicted that two jobs at once would "roughly halve"
+the drain time. Run 2 measured −16% (272 s → 229 s) and more 429s (6 → 23): the provider's rate limit,
+not the worker, became the limit. The RESULT.md and the post-mortem say that, instead of the prediction.
+**Wrong, caught by the script output:** the load script printed `reached the model n/a (no OPS_PASSWORD)`
+in run 1 although the variable was set — we had wrapped the password in `<` `>`, so `/ops` answered 401.
+The message should say the call was refused; we read the numbers from `/ops/api/labs/12` instead and passed
+the password correctly in run 2.
+Also from tonight: CI's `eval` went red twice on HTTP 503/429 that became `unsure` (recall 86.5%, 83.8%); we
+re-ran once, then fixed the cause in PR #31 (retry, test first) instead of re-running again.
