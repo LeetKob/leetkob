@@ -5,6 +5,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import express, { Router, type NextFunction, type Request, type Response } from 'express';
 import { sendProblem, type FieldError } from './problem.ts';
 import { enqueue } from './queue.ts';
+import { log, recordSpan, type TraceCtx } from './obs.ts';
 
 const MAX_BODY = '256kb';
 const MAX_CODE_BYTES = 65_536;
@@ -198,7 +199,27 @@ export function submissionsRouter(db: DatabaseSync) {
     let text: string;
     try {
       const id = Number(q.insert.run(l.labId, l.caller.id, code, codeBytes, submittedAt).lastInsertRowid);
-      enqueue(db, id, submittedAt); // the worker judges it; this handler never does
+      const trace = res.locals.trace as TraceCtx | undefined;
+      const enqStart = Date.now();
+      enqueue(db, id, submittedAt, trace?.traceId ?? null); // the worker judges it; this handler never does
+      res.locals.submissionId = id;
+      if (trace) {
+        recordSpan({
+          traceId: trace.traceId,
+          parentId: trace.spanId,
+          name: 'queue.enqueue',
+          startMs: enqStart,
+          durationMs: Date.now() - enqStart,
+          submissionId: id,
+          attrs: { labId: l.labId },
+        });
+      }
+      log('info', 'submission created', {
+        traceId: trace?.traceId,
+        submissionId: id,
+        labId: l.labId,
+        codeBytes,
+      });
       location = `/submissions/${id}`;
       text = JSON.stringify({
         id,

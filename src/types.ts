@@ -52,7 +52,11 @@ export interface ReviewBudget {
   canSpend: () => boolean;
   recordSpend: (usd: number) => void;
 }
+/** Told how the hard rules went, for the trace (PA#5). */
+export interface ReviewObserver {
+  hardRules?: (info: { startMs: number; durationMs: number; decided: string[]; forModel: string[] }) => void;
+}
 export type ReviewFn = (
   input: ReviewInput,
-  opts: { modelOff: boolean; budget?: ReviewBudget },
+  opts: { modelOff: boolean; budget?: ReviewBudget; observe?: ReviewObserver },
 ) => Promise<ConstraintResult[]>;

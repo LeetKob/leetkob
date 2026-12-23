@@ -18,9 +18,10 @@ const unsure = (constraint: string, unsureReason: ConstraintResult['unsureReason
 });
 
 export function createReview(semantic?: SemanticReview): ReviewFn {
-  return async (input, { modelOff, budget }) => {
+  return async (input, { modelOff, budget, observe }) => {
     const decided = new Map<string, ConstraintResult>();
     const forModel: ReviewInput['constraints'] = [];
+    const hardStart = Date.now();
     for (const c of input.constraints) {
       const d = decideBanList(c.text, input.source);
       if (d)
@@ -32,6 +33,12 @@ export function createReview(semantic?: SemanticReview): ReviewFn {
         });
       else forModel.push(c); // the model is never asked about a constraint a hard rule decided
     }
+    observe?.hardRules?.({
+      startMs: hardStart,
+      durationMs: Date.now() - hardStart,
+      decided: [...decided.keys()],
+      forModel: forModel.map((c) => c.id),
+    });
 
     if (forModel.length > 0) {
       if (modelOff) {
