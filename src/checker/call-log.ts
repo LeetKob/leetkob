@@ -26,6 +26,8 @@ export interface CallEntry {
   promptTokens?: number;
   outputTokens?: number;
   error?: string;
+  /** "Try again later" answers retried before this call answered (src/checker/gemini.ts). */
+  retries?: number;
   /** Constraints a hard rule decided, so the model was not asked about them. */
   skippedByHardRules?: string[];
 }

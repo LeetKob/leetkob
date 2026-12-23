@@ -304,6 +304,7 @@ function depsFromEnv(env: NodeJS.ProcessEnv): WorkerDeps {
               outputTokens: entry.outputTokens ?? 0,
               costUsd: usd,
               requestId: entry.requestId,
+              retries: entry.retries ?? 0,
             },
           });
         }
@@ -316,6 +317,7 @@ function depsFromEnv(env: NodeJS.ProcessEnv): WorkerDeps {
           promptTokens: entry.promptTokens ?? 0,
           outputTokens: entry.outputTokens ?? 0,
           costUsd: usd,
+          retries: entry.retries ?? 0,
           error: entry.error ? entry.error.slice(0, 120) : undefined,
         });
       },
