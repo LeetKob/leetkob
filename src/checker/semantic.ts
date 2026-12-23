@@ -68,6 +68,7 @@ export function createSemanticReview(options: SemanticOptions): SemanticReview {
       model: reply.model,
       promptTokens: reply.promptTokens,
       outputTokens: reply.outputTokens,
+      retries: reply.retries ?? 0,
     });
     const originalLines = input.source.replace(/\r\n?/g, '\n').split('\n');
     return validateAnswer(reply.text, ids, seen.lines, originalLines);

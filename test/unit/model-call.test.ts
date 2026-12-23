@@ -144,6 +144,74 @@ test('an HTTP error is an error whose message never contains the key', async () 
   });
 });
 
+// Load test 2026-12-23 (load/RESULT.md): 14 of 80 calls failed with HTTP 503 or 429 and became unsure.
+// Both are "try again later" answers: the client retries them, within its own timeout.
+test('the client retries HTTP 503 and 429, then answers', async () => {
+  const statuses = [503, 429, 200];
+  let calls = 0;
+  const fetchFn: FakeFetch = async () => {
+    const status = statuses[calls++] ?? 200;
+    return status === 200
+      ? new Response(JSON.stringify(okBody), { status })
+      : new Response('{"error":{"message":"busy"}}', { status });
+  };
+  const client = createGeminiClient({ apiKey: 'k', model: 'm', timeoutMs: 5000, fetchFn, retryBaseMs: 1 });
+  const reply = await client({ system: 'S', user: 'U' });
+  assert.equal(calls, 3);
+  assert.equal(reply.text, '{"verdicts":[]}');
+  assert.equal(reply.retries, 2);
+});
+
+test('the client does not retry other errors, and stops after its retries', async () => {
+  let calls = 0;
+  const bad: FakeFetch = async () => {
+    calls++;
+    return new Response('{}', { status: 400 });
+  };
+  await assert.rejects(
+    createGeminiClient({ apiKey: 'k', model: 'm', timeoutMs: 5000, fetchFn: bad, retryBaseMs: 1 })({
+      system: 'S',
+      user: 'U',
+    }),
+    /400/,
+  );
+  assert.equal(calls, 1, 'a 400 is not retried');
+
+  calls = 0;
+  const busy: FakeFetch = async () => {
+    calls++;
+    return new Response('{}', { status: 503 });
+  };
+  await assert.rejects(
+    createGeminiClient({
+      apiKey: 'k',
+      model: 'm',
+      timeoutMs: 5000,
+      fetchFn: busy,
+      retryBaseMs: 1,
+      retries: 2,
+    })({
+      system: 'S',
+      user: 'U',
+    }),
+    /503/,
+  );
+  assert.equal(calls, 3, 'one call and two retries');
+});
+
+test('a retry never waits past the timeout', async () => {
+  let calls = 0;
+  const fetchFn: FakeFetch = async () => {
+    calls++;
+    return new Response('{}', { status: 429, headers: { 'retry-after': '30' } });
+  };
+  const client = createGeminiClient({ apiKey: 'k', model: 'm', timeoutMs: 200, fetchFn });
+  const started = Date.now();
+  await assert.rejects(client({ system: 'S', user: 'U' }), /429/);
+  assert.equal(calls, 1);
+  assert.ok(Date.now() - started < 1000);
+});
+
 test('the client refuses to start without a key', () => {
   assert.throws(() => createGeminiClient({ apiKey: '', model: 'm', timeoutMs: 1000 }));
 });
